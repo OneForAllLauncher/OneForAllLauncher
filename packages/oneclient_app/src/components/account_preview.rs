@@ -7,6 +7,8 @@ pub fn account_preview(name: String, uuid: uuid::Uuid, avatar: Avatar) -> impl I
         .horizontal()
         .width(Size::fill())
         .spacing(12.)
+        // Measure the flex text at its allocated width before centering the avatar.
+        .content(Content::Flex)
         .cross_align(Alignment::Center)
         .child(avatar.size(48.))
         .child(
