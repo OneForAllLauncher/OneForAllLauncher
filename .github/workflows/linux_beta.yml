@@ -2,7 +2,7 @@ name: OneForAll Linux beta
 
 on:
   push:
-    branches: [ci/linux-beta]
+    branches: [ci/linux-beta, ci/oneforall-session-refresh]
   workflow_dispatch:
 
 concurrency:
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/ci/linux-beta'
+    if: github.ref == 'refs/heads/ci/linux-beta' || github.ref == 'refs/heads/ci/oneforall-session-refresh'
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     permissions:

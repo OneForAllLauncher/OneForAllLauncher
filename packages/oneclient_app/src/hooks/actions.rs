@@ -2009,7 +2009,7 @@ impl Actions {
 
     /// `syncing_bundles` gates every launch button so the readiness check must
     /// happen before the flag is raised not inside the task
-    /// Lets the signed-out bar show at startup instead of on the first launch
+    /// Updates expired and signed-out account indicators at startup.
     pub fn check_sessions() {
         let state = match launcher::state() {
             Ok(state) => state,
@@ -2020,8 +2020,8 @@ impl Actions {
         };
 
         spawn_global(async move {
-            let signed_out = off_ui(async move { state.auth.check_expired_sessions().await }).await;
-            if signed_out {
+            let changed = off_ui(async move { state.auth.check_expired_sessions().await }).await;
+            if changed {
                 super::invalidate_auth_queries(None).await;
             }
         });

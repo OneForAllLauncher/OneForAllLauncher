@@ -852,10 +852,8 @@ impl AuthService {
         Ok(refreshed)
     }
 
-    /// A revoked refresh token is only discovered by trying it doing so at
-    /// startup surfaces the sign-out before the user presses play
-    /// Only lapsed tokens are tried a live one needs no renewal yet
-    /// Returns whether any account was newly marked signed out
+    /// Renew lapsed Microsoft and OneForAll sessions at startup.
+    /// Returns whether a renewal or sign-out changed the account state.
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn check_expired_sessions(&self) -> bool {
         let ids: Vec<Uuid> = self
@@ -864,19 +862,23 @@ impl AuthService {
             .await
             .users
             .values()
-            .filter(|a| a.is_microsoft() && !a.needs_sign_in() && a.is_expired())
+            .filter(|a| {
+                (a.is_microsoft() || a.is_oneforall()) && !a.needs_sign_in() && a.is_expired()
+            })
             .map(|a| a.id)
             .collect();
 
-        let mut signed_out = false;
+        let mut changed = false;
         for id in ids {
             match self.renew_token(id, false).await {
-                Ok(_) => {}
-                Err(AuthError::SessionExpired { .. }) => signed_out = true,
+                Ok(account) => changed |= !account.is_expired(),
+                Err(AuthError::SessionExpired { .. } | AuthError::OneForAllSessionExpired { .. }) => {
+                    changed = true;
+                }
                 Err(err) => tracing::warn!(%id, "startup session check failed: {err}"),
             }
         }
-        signed_out
+        changed
     }
 
     #[tracing::instrument(level = "debug", skip(self), fields(%id))]
