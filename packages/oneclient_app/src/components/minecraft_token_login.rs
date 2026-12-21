@@ -109,7 +109,7 @@ impl MinecraftTokenLogin {
         Button::new()
             .secondary()
             .on_press(move |_| login.open(LoginMode::Add))
-            .child(Icon::new(IconType::CodeSnippet02).size(icon_size))
+            .child(Icon::new(IconType::Key02).size(icon_size))
             .text(t("fork.account.minecraft_token.add"))
     }
     pub fn replace(&mut self, id: Uuid) {

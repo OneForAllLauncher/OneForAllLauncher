@@ -142,6 +142,7 @@ pub enum IconType {
     IconLogo,
     InfoCircle,
     Key01,
+    Key02,
     LayersThree01,
     LayoutRight,
     LayoutTop,

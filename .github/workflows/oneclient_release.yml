@@ -3,7 +3,7 @@ name: OneForAllLauncher Release Build
 
 on:
   push:
-    branches: [main, ci/release-candidate]
+    branches: [main, ci/release-candidate, ci/release-candidate-token-fixes]
   workflow_dispatch:
     inputs:
       prerelease:
@@ -13,7 +13,7 @@ on:
 
 concurrency:
   group: oneforall-release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/ci/release-candidate' }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/ci/release-candidate') }}
 
 # Use the upstream Cargo release profile for all platforms.
 env:
@@ -21,7 +21,7 @@ env:
 
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/release-candidate'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/release-candidate')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -41,7 +41,7 @@ jobs:
           VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
           TAG="oneforall-$VERSION"
           echo "asset_version=${VERSION//+/_}" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_REF" = "refs/heads/ci/release-candidate" ]; then
+          if [[ "$GITHUB_REF" == refs/heads/ci/release-candidate* ]]; then
             echo "should_release=true" >> "$GITHUB_OUTPUT"
             echo "version=$VERSION" >> "$GITHUB_OUTPUT"
             echo "tag=$TAG" >> "$GITHUB_OUTPUT"
