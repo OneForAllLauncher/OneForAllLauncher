@@ -1,3 +1,10 @@
+## OneForAllLauncher 2.16.1 — OneClient update and account fixes
+
+- Updated to OneClient 2.16.1, including fixes for startup memory use and bundle updates.
+- Renew expired OneForAll sessions at startup. If Drasl rejects the session or cannot be reached, Minecraft can still start in local-play mode with the saved username and UUID. The launcher explains when you need to sign in again.
+- Fix the avatar layout in Add Minecraft Token and use the key icon for token sign-in.
+- Preserve the equipped skin when applying a cape-only outfit.
+
 ## OneForAllLauncher 2.16.0+1 — account and Helper Agent update
 
 - Add Minecraft Token accounts from a token or file, with an account preview, optional saved credentials, and an experimental per-account authentication proxy.
