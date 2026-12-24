@@ -176,18 +176,16 @@ pub(super) async fn launch(
     super::share::before_launch(state, &cluster, out).await;
     prepare(state, &cluster, out).await?;
 
-    let account = match &args.account {
-        Some(query) => {
-            let account = find_account(state, query).await?;
-            state.auth.account_for_launch(account.id).await?
-        }
+    let selected = match &args.account {
+        Some(query) => find_account(state, query).await?,
         None => state
             .auth
-            .default_account_for_launch()
+            .default_account()
             .await?
             .context("add a Minecraft account first with `oneforalllauncher account login`")?,
     };
-    if account.needs_sign_in() {
+    let account = oneclient_core::accounts::for_game_launch(&state.auth, selected.id).await?;
+    if account.needs_sign_in() && !account.is_oneforall() {
         out.error(format!(
             "{} is signed out and plays offline, sign in again with `oneforalllauncher account refresh {}` or `oneforalllauncher account login`",
             account.username, account.username
@@ -209,6 +207,20 @@ pub(super) async fn launch(
         &oneclient_core::RepairText::ENGLISH,
     )
     .await?;
+    if let Some(reason) = game.local_play {
+        use oneclient_events::LocalPlayReason;
+        let notice = match reason {
+            LocalPlayReason::SignedOut => "OneForAll session ended. Sign in again for online play.",
+            LocalPlayReason::AccountServiceUnavailable => {
+                "Could not reach or verify the account service."
+            }
+            LocalPlayReason::AccountServerChanged => {
+                "Reconnect your OneForAll account to use the current account server."
+            }
+            LocalPlayReason::RealmsProtectionUnavailable => "Could not verify Realms protection.",
+        };
+        out.line(format!("Minecraft started in local-play mode. {notice}"));
+    }
     drop(claim);
     ipc::allow_handover();
     out.line(format!(

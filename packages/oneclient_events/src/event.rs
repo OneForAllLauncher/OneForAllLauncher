@@ -291,11 +291,19 @@ pub enum ChatEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LocalPlayReason {
+    SignedOut,
+    AccountServiceUnavailable,
+    AccountServerChanged,
+    RealmsProtectionUnavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
     AccountLocalPlay {
         account: Uuid,
-        active: bool,
+        reason: Option<LocalPlayReason>,
     },
     ClustersChanged,
     JavaChanged,

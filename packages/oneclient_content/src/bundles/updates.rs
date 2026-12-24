@@ -22,11 +22,11 @@ use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt};
 
 use crate::bundles::install::{
-    BUNDLE_INSTALL_CONCURRENCY, accepted_bundles, bundle_cluster, decline_unasked_skyblock,
-    disable_was_deliberate, external_ids_by_sha1, find_override, find_user_suppression,
-    heal_bundle_activity, heal_restores, hidden_flags, install_package_from_bundle,
-    overrides_outside_declined, prefetch_bundle_file, remove_artifact_from_cluster,
-    set_artifact_enabled_to, takes_bundle,
+    BUNDLE_INSTALL_CONCURRENCY, accepted_bundles, adopt_external_ids, bundle_cluster,
+    decline_unasked_skyblock, detach_artifact, disable_was_deliberate, external_ids_by_sha1,
+    find_override, find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
+    install_package_from_bundle, outdated_user_copies, overrides_outside_declined,
+    prefetch_bundle_file, remove_artifact_from_cluster, set_artifact_enabled_to, takes_bundle,
 };
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
@@ -38,7 +38,7 @@ use crate::bundles::types::{
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
 use crate::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
-use crate::packages::store::{DownloadMeta, PackageStore};
+use crate::packages::store::{DownloadMeta, OldVersions, PackageStore};
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 
@@ -49,6 +49,9 @@ type SharedPrefetch = Shared<BoxFuture<'static, Result<(), String>>>;
 pub struct Prefetches {
     running: Mutex<HashMap<String, (SharedPrefetch, GroupedProgressChild)>>,
     permits: Semaphore,
+    /// Half of `permits` across every background prefetch, so a launch of
+    /// another instance can still download
+    background: Semaphore,
 }
 
 impl Default for Prefetches {
@@ -56,6 +59,7 @@ impl Default for Prefetches {
         Self {
             running: Mutex::default(),
             permits: Semaphore::new(BUNDLE_INSTALL_CONCURRENCY),
+            background: Semaphore::new(BUNDLE_INSTALL_CONCURRENCY / 2),
         }
     }
 }
@@ -165,8 +169,110 @@ pub async fn check_bundle_updates(
     bundles: &BundlesManager,
     ctx: &ContentCtx,
 ) -> ContentResult<BundleUpdateCheckResult> {
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    if !cluster.uses_bundles() {
+        return Ok(BundleUpdateCheckResult {
+            cluster_id,
+            ..Default::default()
+        });
+    }
+    let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
+    let archives = bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    follow_version_move(&cluster, &archives, ctx).await?;
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
-    check_bundle_updates_inner(cluster_id, bundles, ctx, &overrides).await
+    let outdated = outdated_user_copies(cluster_id, &archives, &archives, false, ctx).await?;
+    check_bundle_updates_inner(cluster_id, &archives, ctx, &overrides, &outdated).await
+}
+
+/// A bundle with no counterpart among `archives` keeps its files and choices,
+/// as it may not be published for the new version yet
+#[tracing::instrument(level = "debug", skip_all, fields(cluster_id = cluster.id))]
+pub(crate) async fn follow_version_move(
+    cluster: &ClusterRow,
+    archives: &[BundleArchive],
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    if archives.is_empty() {
+        return Ok(());
+    }
+    let cluster_id = cluster.id;
+    let renamed: HashMap<String, String> = bundle_catalog_dao::list_moved_from(
+        &ctx.db,
+        cluster_id,
+        &cluster.mc_version,
+        cluster.mc_loader,
+        ContentType::Mod as i64,
+    )
+    .await?
+    .into_iter()
+    .filter_map(|(name, category)| {
+        let category = category?;
+        let to = archives.iter().find(|archive| {
+            let candidate = archive.manifest.category.trim();
+            candidate.eq_ignore_ascii_case(category.trim())
+        })?;
+        Some((name, to.manifest.name.clone()))
+    })
+    .collect();
+    if renamed.is_empty() {
+        return Ok(());
+    }
+    adopt_external_ids(cluster_id, archives, ctx).await?;
+
+    let accepted = accepted_bundles(cluster_id, ctx).await?;
+    let successor = |name: &str, package_id: &str| {
+        archives
+            .iter()
+            .filter(|archive| {
+                let mut files = archive.manifest.files.iter();
+                files.any(|file| file.kind.package_id() == package_id)
+            })
+            .max_by_key(|archive| {
+                (
+                    renamed.get(name) == Some(&archive.manifest.name),
+                    takes_bundle(archive, &accepted),
+                )
+            })
+            .map(|archive| archive.manifest.name.clone())
+    };
+
+    let mut overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    overrides
+        .sort_by_key(|row| OverrideType::parse(&row.override_type) == Some(OverrideType::Enabled));
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let packages: Vec<(String, String, String)> = overrides
+        .into_iter()
+        .map(|row| (row.bundle_name, row.package_id))
+        .chain(
+            tracked
+                .into_iter()
+                .filter_map(|row| Some((row.bundle_name?, row.package_id?))),
+        )
+        .filter(|(name, _)| renamed.contains_key(name))
+        .filter_map(|(name, package_id)| {
+            let to = successor(&name, &package_id)?;
+            Some((name, package_id, to))
+        })
+        .collect();
+
+    bundle_dao::move_to_bundles(
+        &ctx.db,
+        cluster_id,
+        &packages,
+        &renamed,
+        ContentType::Mod as i64,
+    )
+    .await?;
+    if !packages.is_empty() {
+        tracing::info!(
+            cluster_id,
+            packages = packages.len(),
+            "moved bundle choices to the bundles of the new game version"
+        );
+    }
+    Ok(())
 }
 
 /// Local only nothing tracked and nothing opted into is a cluster no bundle can
@@ -186,20 +292,16 @@ pub async fn cluster_has_bundle_content(cluster_id: i64, ctx: &ContentCtx) -> Co
         .is_empty())
 }
 
-#[tracing::instrument(level = "debug", skip(bundles, ctx, overrides))]
+/// `outdated` copies count as missing, so their replacements are offered
+#[tracing::instrument(level = "debug", skip(archives, ctx, overrides, outdated))]
 async fn check_bundle_updates_inner(
     cluster_id: i64,
-    bundles: &BundlesManager,
+    archives: &[BundleArchive],
     ctx: &ContentCtx,
     overrides: &[ClusterBundleOverrideRow],
+    outdated: &HashSet<String>,
 ) -> ContentResult<BundleUpdateCheckResult> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    if !cluster.uses_bundles() {
-        return Ok(BundleUpdateCheckResult {
-            cluster_id,
-            ..Default::default()
-        });
-    }
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).ok_or_else(|| {
         ContentError::InvalidData {
             reason: format!("unknown loader {}", cluster.mc_loader),
@@ -213,10 +315,6 @@ async fn check_bundle_updates_inner(
 
     let (all_installed_managed_keys, all_installed_external_hashes) =
         installed_bundle_keys(ctx, &all_linked).await?;
-
-    let archives = bundles
-        .archives_for(ctx, &cluster.mc_version, loader)
-        .await?;
 
     let tracked_bundle_names: HashSet<String> = bundle_packages
         .iter()
@@ -264,7 +362,7 @@ async fn check_bundle_updates_inner(
         (String, crate::bundles::types::BundleFile),
     > = HashMap::new();
 
-    for archive in &archives {
+    for archive in archives {
         let mut files_map = HashMap::new();
         let mut hidden_dependency_keys = HashSet::new();
         let mut hidden_explicit_keys = HashSet::new();
@@ -309,7 +407,7 @@ async fn check_bundle_updates_inner(
         .collect();
 
     let mut candidate_keys_by_bundle = HashMap::new();
-    for archive in &archives {
+    for archive in archives {
         let Some(files_map) = bundle_versions.get(&archive.manifest.name) else {
             continue;
         };
@@ -340,11 +438,11 @@ async fn check_bundle_updates_inner(
         .map(|a| a.manifest.name.as_str())
         .collect();
 
-    let external_ids = external_ids_by_sha1(&archives);
+    let external_ids = external_ids_by_sha1(archives);
     let mut updates_available = Vec::new();
     let mut removals_available = Vec::new();
     let suppressors =
-        overrides_outside_declined(cluster_id, &archives, overrides.to_vec(), ctx).await?;
+        overrides_outside_declined(cluster_id, archives, overrides.to_vec(), ctx).await?;
 
     for bundle_pkg in &bundle_packages {
         let Some(pkg_id) = &bundle_pkg.package_id else {
@@ -466,7 +564,7 @@ async fn check_bundle_updates_inner(
     let addition_eligible_bundles = addition_eligible_bundles(
         ctx,
         cluster_id,
-        &archives,
+        archives,
         &bundle_packages,
         &all_linked,
         overrides,
@@ -488,13 +586,16 @@ async fn check_bundle_updates_inner(
         .collect();
     let live_or_tracked: Vec<_> = all_linked
         .iter()
-        .filter(|item| item.enabled || tracked_hashes.contains(item.hash.as_str()))
+        .filter(|item| {
+            (item.enabled && !outdated.contains(&item.hash))
+                || tracked_hashes.contains(item.hash.as_str())
+        })
         .collect();
     let (live_managed_keys, _) = installed_bundle_keys(ctx, live_or_tracked).await?;
     planned_addition_keys.retain(|key| !key.starts_with("m:") || live_managed_keys.contains(key));
     let opt_outs = TypeOptOuts::load(
         cluster_id,
-        &archives,
+        archives,
         &addition_eligible_bundles,
         overrides,
         &installed_keys,
@@ -502,7 +603,7 @@ async fn check_bundle_updates_inner(
     )
     .await?;
 
-    for archive in &archives {
+    for archive in archives {
         if !addition_eligible_bundles.contains(&archive.manifest.name) {
             continue;
         }
@@ -565,6 +666,25 @@ async fn check_bundle_updates_inner(
         }
     }
 
+    // A bundle listing the outdated file itself by link would bring it back
+    // next to its replacement
+    let replacing: HashSet<String> = additions_available
+        .iter()
+        .filter_map(|addition| match &addition.new_file.kind {
+            BundleFileKind::Managed { project_id, .. } => Some(project_id.clone()),
+            BundleFileKind::External { .. } => None,
+        })
+        .collect();
+    additions_available.retain(|addition| match &addition.new_file.kind {
+        BundleFileKind::External { file: ext, .. } if outdated.contains(&ext.sha1) => {
+            !all_linked_by_hash
+                .get(&ext.sha1)
+                .and_then(|info| info.project_id.as_ref())
+                .is_some_and(|project_id| replacing.contains(project_id))
+        }
+        _ => true,
+    });
+
     Ok(BundleUpdateCheckResult {
         cluster_id,
         updates_available,
@@ -590,6 +710,60 @@ pub async fn apply_bundle_updates(
         apply_bundle_updates_with(cluster_id, bundles, ctx, Some(&session), deadline).await;
     session.finish();
     result
+}
+
+/// Downloads the cluster's pending bundle files into the package cache without
+/// installing them, so the launch finds them there
+#[tracing::instrument(level = "debug", skip(bundles, ctx))]
+pub async fn prefetch_bundle_updates(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
+        return Ok(());
+    };
+    if bisect_dao::is_active(&ctx.db, cluster_id).await? {
+        return Ok(());
+    }
+
+    let check = check_bundle_updates(cluster_id, bundles, ctx).await?;
+    let mut files: Vec<BundleFile> = check
+        .updates_available
+        .into_iter()
+        .map(|update| update.new_file)
+        .chain(
+            check
+                .additions_available
+                .into_iter()
+                .map(|addition| addition.new_file),
+        )
+        .collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    files.sort_by_key(|file| std::cmp::Reverse(file.size));
+
+    tracing::info!(
+        cluster_id,
+        files = files.len(),
+        "downloading bundle updates ahead of the next launch"
+    );
+    let meta = &bundles.download_meta(&cluster).await;
+    futures_util::stream::iter(files)
+        .for_each_concurrent(None, |file| async move {
+            let _slot = ctx.prefetches.background.acquire().await;
+            if let Err(err) = shared_prefetch(&file, Some(meta), None, ctx).await {
+                tracing::debug!(
+                    cluster_id,
+                    package_id = %file.kind.package_id(),
+                    error = %err,
+                    "background bundle download failed"
+                );
+            }
+        })
+        .await;
+    Ok(())
 }
 
 pub(crate) fn past(deadline: Option<Instant>) -> bool {
@@ -622,26 +796,23 @@ pub async fn apply_bundle_updates_with(
     let lock = cluster_lock(cluster_id);
     let _guard = lock.lock().await;
 
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
+    let archives = &bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    follow_version_move(&cluster, archives, ctx).await?;
     // Must run first
     // the check below never consults `enabled` so unrecorded disables would
     // read as healthy and be left untouched
-    let archives = {
-        let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-        let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
-        let archives = bundles.archives_for(ctx, &cluster.mc_version, loader).await;
-        if let Ok(archives) = &archives {
-            heal_bundle_activity(cluster_id, archives, ctx).await?;
-            decline_unasked_skyblock(&cluster, archives, ctx).await?;
-        }
-        archives
-    };
+    heal_bundle_activity(cluster_id, archives, ctx).await?;
+    decline_unasked_skyblock(&cluster, archives, ctx).await?;
+    let outdated = outdated_user_copies(cluster_id, archives, archives, false, ctx).await?;
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
-    let check = check_bundle_updates_inner(cluster_id, bundles, ctx, &overrides).await?;
-    let suppressing = match &archives {
-        Ok(archives) => overrides_outside_declined(cluster_id, archives, overrides, ctx).await?,
-        Err(_) => overrides,
-    };
+    let check =
+        check_bundle_updates_inner(cluster_id, archives, ctx, &overrides, &outdated).await?;
+    let suppressing = overrides_outside_declined(cluster_id, archives, overrides, ctx).await?;
 
     tracing::info!(
         cluster_id,
@@ -724,6 +895,7 @@ pub async fn apply_bundle_updates_with(
                     .downloads_failed
                     .push(format!("{}: ran out of time", file.display_name()));
                 result.stopped_early = true;
+                result.timed_out = true;
             }
         }
     }
@@ -757,7 +929,8 @@ pub async fn apply_bundle_updates_with(
         {
             continue;
         }
-        match remove_artifact_from_cluster(cluster_id, &removal.hash, false, ctx).await {
+        // Keeps the user's choice, as a later bundle can ship the mod again
+        match detach_artifact(cluster_id, &removal.hash, ctx).await {
             Ok(()) => result.removals_applied.push(removal),
             Err(err) => {
                 tracing::warn!(
@@ -774,11 +947,23 @@ pub async fn apply_bundle_updates_with(
     }
 
     for update in check.updates_available {
+        // An update that stays off must not take the user's own copy with it
+        let stays_off = !on_before.contains(&update.installed_hash)
+            && disable_was_deliberate(find_user_suppression(
+                &suppressing,
+                &update.new_file.kind.package_id(),
+            ));
+        let old = if stays_off {
+            OldVersions::Keep
+        } else {
+            OldVersions::Drop
+        };
         let applied = match install_package_from_bundle(
             &update.new_file,
             update.cluster_id,
             &update.bundle_name,
             true,
+            old,
             Some(meta),
             None,
             ctx,
@@ -812,6 +997,7 @@ pub async fn apply_bundle_updates_with(
             addition.cluster_id,
             &addition.bundle_name,
             true,
+            OldVersions::DropShared(&outdated),
             Some(meta),
             None,
             ctx,
@@ -1000,7 +1186,8 @@ async fn reconcile_addition(
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     let file_id = addition.new_file.kind.package_id();
-    let suppression = find_user_suppression(overrides, &file_id);
+    let suppression = find_override(overrides, &addition.bundle_name, &file_id)
+        .or_else(|| find_user_suppression(overrides, &file_id));
     settle_bundle_file(
         addition.cluster_id,
         hash,
@@ -1896,6 +2083,7 @@ mod tests {
             1,
             "Bundle",
             true,
+            OldVersions::Drop,
             Some(&session),
             None,
             &ctx,

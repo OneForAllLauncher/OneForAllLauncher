@@ -911,6 +911,36 @@ impl AuthService {
         Ok(account)
     }
 
+    /// Validate a saved OneForAll game session without rotating it. Scope the probe
+    /// to the authority already checked by the game launcher.
+    pub async fn validate_oneforall_for_game(
+        &self,
+        mut account: MinecraftAccount,
+    ) -> AuthResult<MinecraftAccount> {
+        if !account.is_oneforall() || account.access_token.is_empty() || account.needs_sign_in() {
+            return Ok(account);
+        }
+        if let Err(error) = crate::custom::validate_oneforall_session(&account).await {
+            if matches!(error, crate::custom::CustomAuthError::InvalidSession) {
+                let guard = self.refresh_guard(account.id);
+                let _serialised = guard.lock().await;
+                let mut store = self.store.lock().await;
+                let current = store
+                    .get_account(account.id)
+                    .ok_or(AuthError::AccountNotFound(account.id))?;
+                if current.access_token == account.access_token
+                    && current.custom.as_ref().map(|data| &data.server)
+                        == account.custom.as_ref().map(|data| &data.server)
+                {
+                    account.signed_out = true;
+                    store.mark_signed_out(account.id).await?;
+                }
+            }
+            account.access_token.clear();
+        }
+        Ok(account)
+    }
+
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn default_account_for_launch(&self) -> AuthResult<Option<MinecraftAccount>> {
         let Some(id) = self.store.lock().await.resolve_default_id().await? else {

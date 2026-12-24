@@ -27,7 +27,9 @@ use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_discord::Presence;
-use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
+use oneclient_events::{
+    CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage, LocalPlayReason,
+};
 use oneclient_mc::{
     self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
     game_files_missing, get_loader_version, resolve_minecraft_version,
@@ -41,6 +43,20 @@ pub fn is_running(state: &LauncherState, cluster_id: i64) -> bool {
 pub struct LaunchedGame {
     pub cluster_id: i64,
     pub pid: Option<u32>,
+    pub local_play: Option<LocalPlayReason>,
+}
+
+fn initial_local_play(account: &MinecraftAccount) -> Option<LocalPlayReason> {
+    if account.is_oneforall() {
+        if account.needs_sign_in() {
+            return Some(LocalPlayReason::SignedOut);
+        }
+        if account.authlib_url() != Some(super::oneforall::DEFAULT_AUTH_URL) {
+            return Some(LocalPlayReason::AccountServerChanged);
+        }
+    }
+    (account.authlib_url().is_some() && account.access_token.is_empty())
+        .then_some(LocalPlayReason::AccountServiceUnavailable)
 }
 
 #[tracing::instrument(skip(state, account))]
@@ -68,9 +84,6 @@ pub async fn launch_cluster_with(
             "Wait for the folder move before starting Minecraft.",
         )
         .into());
-    }
-    if account.is_oneforall() {
-        super::oneforall::verify_authority(account)?;
     }
 
     // Parallel clusters or not a cluster runs only once a second game would
@@ -570,22 +583,26 @@ async fn start(
     let arg_map = version_info.arguments.clone().unwrap_or_default();
 
     let authority = account.authlib_url();
-    let mut local_play = authority.is_some() && account.access_token.is_empty();
+    let mut local_play = initial_local_play(account);
     let mut effective_authority = None;
     let mut metadata = String::new();
-    if let Some(authority) = authority {
-        match super::elyby::metadata(authority, local_play).await? {
-            super::elyby::Metadata::Online {
+    if let Some(authority) = authority.filter(|_| !account.is_oneforall() || local_play.is_none()) {
+        match super::elyby::metadata(authority, local_play.is_some()).await {
+            Ok(super::elyby::Metadata::Online {
                 authority,
                 document,
-            } => {
+            }) => {
                 effective_authority = Some(authority);
                 metadata = document;
             }
-            super::elyby::Metadata::Unreachable(cached) => {
-                local_play = true;
+            Ok(super::elyby::Metadata::Unreachable(cached)) => {
+                local_play.get_or_insert(LocalPlayReason::AccountServiceUnavailable);
                 metadata = cached.unwrap_or_default();
             }
+            Err(_) if account.is_oneforall() => {
+                local_play = Some(LocalPlayReason::AccountServiceUnavailable);
+            }
+            Err(error) => return Err(error),
         }
     }
     oneclient_cluster::logs::censor_username(&account.username);
@@ -593,7 +610,7 @@ async fn start(
     let mut mc_args = arguments::minecraft_arguments(
         arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
         version_info.minecraft_arguments.as_deref(),
-        if local_play {
+        if local_play.is_some() {
             "0"
         } else {
             &account.access_token
@@ -666,7 +683,7 @@ async fn start(
     )?;
 
     let mut agent_launch = None;
-    if account.is_oneforall() && !local_play {
+    if account.is_oneforall() && local_play.is_none() {
         let agent = super::oneforall::prepare(
             &version.id,
             cluster.mc_loader,
@@ -676,7 +693,7 @@ async fn start(
             &client_jar,
             &classpaths,
             &jvm_args,
-            local_play,
+            false,
         )
         .await;
         match agent {
@@ -690,7 +707,7 @@ async fn start(
                 if message == super::oneforall::UNVERIFIED_REALMS =>
             {
                 // No Drasl credential enters a game whose guard cannot be verified.
-                local_play = true;
+                local_play = Some(LocalPlayReason::RealmsProtectionUnavailable);
                 mc_args = arguments::minecraft_arguments(
                     arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
                     version_info.minecraft_arguments.as_deref(),
@@ -754,6 +771,14 @@ async fn start(
     }
 
     jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
+    jvm_args.push(format!(
+        "-Doneclient.bundles={}",
+        if cluster.uses_bundles() {
+            "launcher"
+        } else {
+            "mod"
+        }
+    ));
     #[cfg(target_os = "linux")]
     jvm_args.extend(wayland_only_jvm_args(
         std::env::var_os("DISPLAY"),
@@ -768,10 +793,11 @@ async fn start(
         format!("-XX:ErrorFile={}%p.log", error_file.replace('%', "%%")),
     );
 
-    if local_play {
+    if local_play.is_some() {
         jvm_args.retain(|argument| !argument.starts_with("-Dpolyplus.apiUrl="));
         jvm_args.push("-Dpolyplus.apiUrl=https://127.0.0.1:1".into());
-        if !metadata.is_empty()
+        if !account.is_oneforall()
+            && !metadata.is_empty()
             && let Some(auth_url) = authority
             && let Some(argument) = super::elyby::cached_java_argument(auth_url).await
         {
@@ -784,7 +810,7 @@ async fn start(
             jvm_args.push(format!("-Dauthlibinjector.yggdrasil.prefetched={metadata}"));
         }
     }
-    match if local_play {
+    match if local_play.is_some() {
         Ok(None)
     } else {
         super::elyby::skin_argument(account, force_skin).await
@@ -821,6 +847,7 @@ async fn start(
         java = %java.absolute_path,
         jvm_args = jvm_args.len(),
         mc_args = mc_args.len(),
+        ?local_play,
         cwd = %cwd.display(),
         "spawning minecraft process"
     );
@@ -835,7 +862,7 @@ async fn start(
 
     apply_env(&mut command, &profile);
 
-    if account.is_oneforall() || local_play {
+    if account.is_oneforall() || local_play.is_some() {
         for key in [
             "POLYPLUS_TOKEN",
             "POLYPLUS_TOKEN_PROFILE",
@@ -930,10 +957,10 @@ async fn start(
         Some(program) => GameError::wrapper_spawn(program, &err),
         None => GameError::Spawn(err.to_string()),
     })?;
-    if authority.is_some() {
+    if authority.is_some() || account.is_oneforall() {
         events.emit(oneclient_events::Signal::AccountLocalPlay {
             account: account.id,
-            active: local_play,
+            reason: local_play,
         });
     }
     let pid = child.id();
@@ -1027,7 +1054,11 @@ async fn start(
         .await;
     });
 
-    Ok(LaunchedGame { cluster_id, pid })
+    Ok(LaunchedGame {
+        cluster_id,
+        pid,
+        local_play,
+    })
 }
 
 async fn running_cluster_name(state: &Arc<LauncherState>, cluster_id: i64) -> String {
@@ -1585,6 +1616,41 @@ fn apply_env(command: &mut Command, profile: &GameSettingsProfile) {
                 command.env(key, value);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod local_play_tests {
+    use super::{LocalPlayReason, initial_local_play};
+    use oneclient_auth::{AccountKind, CustomAccountData, CustomServer, offline_account};
+
+    #[test]
+    fn oneforall_profile_can_launch_locally_without_its_original_server() {
+        let mut account = offline_account("Fixture".to_owned());
+        assert_eq!(initial_local_play(&account), None);
+        account.kind = AccountKind::OneForAll;
+        assert_eq!(
+            initial_local_play(&account),
+            Some(LocalPlayReason::AccountServerChanged)
+        );
+        account.custom = Some(CustomAccountData {
+            server: CustomServer::oneforall(super::super::oneforall::DEFAULT_AUTH_URL).unwrap(),
+            client_token: "fixture".into(),
+        });
+        account.access_token = "fixture".into();
+        assert_eq!(initial_local_play(&account), None);
+
+        account.access_token.clear();
+        assert_eq!(
+            initial_local_play(&account),
+            Some(LocalPlayReason::AccountServiceUnavailable)
+        );
+        account.signed_out = true;
+        account.custom = None;
+        assert_eq!(
+            initial_local_play(&account),
+            Some(LocalPlayReason::SignedOut)
+        );
     }
 }
 

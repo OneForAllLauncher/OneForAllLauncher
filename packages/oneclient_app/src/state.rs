@@ -81,7 +81,7 @@ pub struct AppState {
     pub center_open: bool,
     pub game: GameState,
     pub account_switcher_open: bool,
-    pub account_local_play: HashSet<uuid::Uuid>,
+    pub account_local_play: HashMap<uuid::Uuid, oneclient_events::LocalPlayReason>,
     pub control_center_open: bool,
     pub social_open: bool,
     pub social_popped_notice: bool,

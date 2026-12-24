@@ -209,17 +209,7 @@ async fn post(
         if oneforall_refresh && matches!(status, 401 | 403) {
             // Drasl explicitly identifies invalid sessions in its Yggdrasil reply.
             // A denial from a gateway should leave the saved session intact.
-            let mut response = response;
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                if body.len() + chunk.len() > 4096 {
-                    return Err(CustomAuthError::Rejected(status));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            if is_invalid_oneforall_session(&body) {
-                return Err(CustomAuthError::InvalidSession);
-            }
+            return Err(oneforall_rejection(response).await?);
         }
         return Err(CustomAuthError::Rejected(status));
     }
@@ -230,6 +220,60 @@ async fn post(
         ));
     }
     Ok(data)
+}
+
+async fn oneforall_rejection(
+    mut response: reqwest::Response,
+) -> Result<CustomAuthError, CustomAuthError> {
+    let status = response.status().as_u16();
+    let rejected = CustomAuthError::Rejected(status);
+    if !matches!(status, 401 | 403) {
+        return Ok(rejected);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > 4096 {
+            return Ok(rejected);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(if is_invalid_oneforall_session(&body) {
+        CustomAuthError::InvalidSession
+    } else {
+        rejected
+    })
+}
+
+pub(crate) async fn validate_oneforall_session(
+    account: &MinecraftAccount,
+) -> Result<(), CustomAuthError> {
+    let custom = account.custom.as_ref().ok_or_else(|| {
+        CustomAuthError::InvalidResponse("Missing server details; sign in again".into())
+    })?;
+    custom.server.verify_oneforall()?;
+    // This short probe neither renews nor rotates the token.
+    let client = if let Some(proxy) = &account.proxy {
+        proxy.client().map_err(|_| {
+            CustomAuthError::InvalidResponse("Could not configure account proxy".into())
+        })?
+    } else {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+    };
+    let response = client
+        .post(custom.server.endpoint("/authserver/validate")?)
+        .timeout(std::time::Duration::from_secs(4))
+        .json(&serde_json::json!({
+            "accessToken": account.access_token, "clientToken": custom.client_token
+        }))
+        .send()
+        .await?;
+    if response.status() == reqwest::StatusCode::NO_CONTENT {
+        Ok(())
+    } else {
+        Err(oneforall_rejection(response).await?)
+    }
 }
 
 fn is_invalid_oneforall_session(body: &[u8]) -> bool {
@@ -592,7 +636,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oneforall_credentials_do_not_follow_authenticate_or_profile_refresh_redirects() {
+    async fn oneforall_credentials_do_not_follow_authentication_redirects() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -605,7 +649,7 @@ mod tests {
         ))
         .unwrap();
         let issuer = tokio::spawn(async move {
-            for path in ["authenticate", "refresh"] {
+            for path in ["authenticate", "refresh", "validate"] {
                 let (mut stream, _) = issuing_host.accept().await.unwrap();
                 let mut head = Vec::new();
                 while !head.ends_with(b"\r\n\r\n") {
@@ -636,6 +680,7 @@ mod tests {
             Err(CustomAuthError::Rejected(307))
         ));
 
+        let response_authority = server.api_url.clone();
         let response = response_to_login(
             server,
             serde_json::from_value(json!({
@@ -660,6 +705,17 @@ mod tests {
             )
             .await,
             Err(crate::AuthError::Custom(CustomAuthError::Rejected(307)))
+        ));
+        let mut account = crate::offline_account("Fixture".into());
+        account.kind = AccountKind::OneForAll;
+        account.access_token = "access-fixture".into();
+        account.custom = Some(CustomAccountData {
+            server: CustomServer::oneforall(&response_authority).unwrap(),
+            client_token: "client-fixture".into(),
+        });
+        assert!(matches!(
+            validate_oneforall_session(&account).await,
+            Err(CustomAuthError::Rejected(307))
         ));
         assert!(auth.list_accounts().await.is_empty());
         issuer.await.unwrap();

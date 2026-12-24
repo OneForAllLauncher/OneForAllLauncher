@@ -178,10 +178,10 @@ impl EventPump {
                     crate::hooks::cloud_sync_signal(crate::hooks::CloudSignal::Changed(None));
                 }
                 Event::Signal(Signal::JavaChanged) => folded.java = true,
-                Event::Signal(Signal::AccountLocalPlay { account, active }) => {
+                Event::Signal(Signal::AccountLocalPlay { account, reason }) => {
                     let mut status = self.station.write_channel(AppChannel::AccountLocalPlay);
-                    if active {
-                        status.account_local_play.insert(account);
+                    if let Some(reason) = reason {
+                        status.account_local_play.insert(account, reason);
                     } else {
                         status.account_local_play.remove(&account);
                     }

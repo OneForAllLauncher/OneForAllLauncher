@@ -171,21 +171,6 @@ fn settings_path() -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn verify_authority(account: &MinecraftAccount) -> Result<(), GameError> {
-    let authority = account.authlib_url();
-    if authority == Some(LEGACY_AUTH_URL) {
-        return Err(GameError::OneForAllLaunch(
-            "This OneForAll account was added before the server moved. Use Sign into OneForAll to add it again before launching.",
-        ));
-    }
-    if authority != Some(DEFAULT_AUTH_URL) {
-        return Err(GameError::OneForAllLaunch(
-            "This OneForAll beta supports Minecraft launch with the project Drasl server. Select a project OneForAll account or another account.",
-        ));
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum AgentSource {
     Bundled,

@@ -4,6 +4,7 @@ use freya::animation::{AnimNum, Ease, Function, OnCreation, use_animation};
 use freya::prelude::*;
 use freya::radio::use_radio;
 use freya::router::RouterContext;
+use oneclient_events::LocalPlayReason;
 use oneclient_net::status::{self, ServiceStatus};
 
 use crate::components::{Icon, IconType};
@@ -27,7 +28,7 @@ enum Issue {
     SignedOut,
     McAuthDown,
     PolyfrostDown,
-    AccountLocalPlay(uuid::Uuid),
+    AccountLocalPlay((uuid::Uuid, LocalPlayReason)),
 }
 
 /// What the bar reacts to the network probe plus whether the active account
@@ -36,7 +37,7 @@ enum Issue {
 struct Conditions {
     status: ServiceStatus,
     signed_out_as: Option<String>,
-    local_play: Option<uuid::Uuid>,
+    local_play: Option<(uuid::Uuid, LocalPlayReason)>,
 }
 
 impl Issue {
@@ -60,9 +61,19 @@ impl Issue {
             },
             Self::McAuthDown => t("oneclient.components.status_bar.mc_auth_down").to_string(),
             Self::PolyfrostDown => t("oneclient.components.status_bar.polyfrost_down").to_string(),
-            Self::AccountLocalPlay(_) => {
-                t("oneclient.components.status_bar.account_local_play").to_string()
+            Self::AccountLocalPlay((_, reason)) => match reason {
+                LocalPlayReason::SignedOut => t("fork.oneforall.local_play.signed_out"),
+                LocalPlayReason::AccountServiceUnavailable => {
+                    t("oneclient.components.status_bar.account_local_play")
+                }
+                LocalPlayReason::AccountServerChanged => {
+                    t("fork.oneforall.local_play.server_changed")
+                }
+                LocalPlayReason::RealmsProtectionUnavailable => {
+                    t("fork.oneforall.local_play.realms_protection")
+                }
             }
+            .to_string(),
         }
     }
 
@@ -88,7 +99,15 @@ impl Issue {
 
     /// Where pressing the message takes the user if anywhere
     fn route(self) -> Option<Route> {
-        matches!(self, Self::SignedOut).then_some(Route::SettingsAccounts {})
+        matches!(
+            self,
+            Self::SignedOut
+                | Self::AccountLocalPlay((
+                    _,
+                    LocalPlayReason::SignedOut | LocalPlayReason::AccountServerChanged
+                ))
+        )
+        .then_some(Route::SettingsAccounts {})
     }
 }
 
@@ -130,10 +149,14 @@ impl Component for StatusBar {
             let account = try_default_account(&current_account);
             Conditions {
                 status: *status.read(),
-                local_play: account
-                    .as_ref()
-                    .map(|a| a.id)
-                    .filter(|id| local_play.read().account_local_play.contains(id)),
+                local_play: account.as_ref().and_then(|a| {
+                    local_play
+                        .read()
+                        .account_local_play
+                        .get(&a.id)
+                        .copied()
+                        .map(|reason| (a.id, reason))
+                }),
                 signed_out_as: account.filter(|a| a.needs_sign_in()).map(|a| a.username),
             }
         };
