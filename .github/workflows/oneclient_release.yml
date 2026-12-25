@@ -79,12 +79,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos-26
             target: aarch64-apple-darwin
             os_key: darwin
             arch: aarch64
             formats: app,dmg
-          - platform: macos-latest
+          - platform: macos-26-intel
             target: x86_64-apple-darwin
             os_key: darwin
             arch: x86_64
@@ -412,11 +412,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos-26
             target: aarch64-apple-darwin
             os_key: darwin
             arch: aarch64
-          - platform: macos-latest
+          - platform: macos-26-intel
             target: x86_64-apple-darwin
             os_key: darwin
             arch: x86_64
