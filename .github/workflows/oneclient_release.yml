@@ -228,7 +228,7 @@ jobs:
       - name: (macOS) Verify Apple Silicon binary
         if: matrix.os_key == 'darwin' && matrix.arch == 'aarch64'
         shell: bash
-        run: lipo -verify_arch arm64 "target/${{ matrix.target }}/release/oneforall_app"
+        run: lipo "target/${{ matrix.target }}/release/oneforall_app" -verify_arch arm64
 
       - name: (macOS) Verify deployment target
         if: matrix.macos_deployment_target != ''
@@ -525,7 +525,7 @@ jobs:
           if [ "$OS_KEY" = windows ]; then ext=".exe"; fi
           out="${CARGO_TARGET_DIR:-target}${TARGET:+/$TARGET}/release"
           if [ "$OS_KEY" = darwin ] && [ "$ARCH" = aarch64 ]; then
-            lipo -verify_arch arm64 "$out/oneforalllauncher"
+            lipo "$out/oneforalllauncher" -verify_arch arm64
           fi
           mkdir -p dist
           cp "$out/oneforalllauncher$ext" "dist/OneForAllLauncher_${ASSET_VERSION}_${OS_KEY}_${ARCH}_cli$ext"
